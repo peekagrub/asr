@@ -61,31 +61,48 @@ impl Module {
         };
 
         let type_info_definition_table: Address = {
-            const GLOBAL_METADATA: Signature<20> =
-                Signature::new("67 6C 6F 62 61 6C 2D 6D 65 74 61 64 61 74 61 2E 64 61 74 00");
-            let s_metadata = GLOBAL_METADATA.scan_process_range(process, il2cpp_module)?;
+            // The old `global-metadata.dat` string scan no longer works on
+            // current IL2CPP builds. Instead we anchor on the exported
+            // `il2cpp_image_get_class` (a thin wrapper) and follow its tail-call
+            // `jmp`s down to the routine that reads the type info table.
+            let mut func = pe::symbols(process, il2cpp_module.0)
+                .find(|symbol| {
+                    symbol
+                        .get_name::<32>(process)
+                        .is_ok_and(|name| name.matches("il2cpp_image_get_class"))
+                })?
+                .address;
 
-            const LEA: Signature<3> = Signature::new("48 8D 0D");
-            let lea: Address = LEA
-                .scan_iter(process, il2cpp_module)
-                .map(|addr| addr + 3)
-                .find(|&addr| {
-                    let Ok(offset) = process.read::<i32>(addr) else {
-                        return false;
-                    };
+            // That routine loads the table with `mov rax, [rip+x]` and indexes
+            // it with a scaled `lea`. The two appear in either order depending
+            // on the build: `mov` then `lea` (e.g. GRIME II, Suikoden) or `lea`
+            // then `mov` (e.g. Sea of Stars, Eiyuden). Either way `48 8B 05`
+            // (the `mov`) is the anchor; its 4-byte RIP displacement points at
+            // the table.
+            const MOV_LEA: Signature<9> = Signature::new("48 8B 05 ?? ?? ?? ?? ?? 8D");
+            const LEA_MOV: Signature<11> = Signature::new("48 8D ?? ?? ?? ?? ?? ?? 48 8B 05");
+            const JMP: Signature<1> = Signature::new("E9");
 
-                    addr + 0x4 + offset == s_metadata
-                })?;
+            let mut hops = 0;
+            loop {
+                let mov = MOV_LEA.scan_process_range(process, (func, 0x120)).or_else(|| {
+                    LEA_MOV
+                        .scan_process_range(process, (func, 0x120))
+                        .map(|hit| hit + 8)
+                });
+                if let Some(mov) = mov {
+                    let addr = mov + 3;
+                    break addr + 0x4 + process.read::<i32>(addr).ok()?;
+                }
 
-            const SHR: Signature<3> = Signature::new("48 C1 E9");
-            let shr: Address = SHR
-                .scan_process_range(process, (lea, 0x200))
-                .map(|addr| addr + 3)?;
+                let jmp = JMP.scan_process_range(process, (func, 0x120))? + 1;
+                func = jmp + 0x4 + process.read::<i32>(jmp).ok()?;
 
-            const RAX: Signature<3> = Signature::new("48 89 05");
-            RAX.scan_process_range(process, (shr, 0x100))
-                .map(|addr| addr + 3)
-                .and_then(|addr| Some(addr + 0x4 + process.read::<i32>(addr).ok()?))?
+                hops += 1;
+                if hops > 8 {
+                    return None;
+                }
+            }
         };
 
         Some(Self {
